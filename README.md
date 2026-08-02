@@ -57,6 +57,16 @@ mkdir output/
 Pour convertir toutes les images dans data/ vers le dossier build/output/ à une
 taille de 480 pixels.
 
+`asset_conv` traite les tâches avec un pool de fils (multithread). Le nombre de
+fils se règle par la variable d'environnement `ASSET_CONV_THREADS`. Sans elle,
+le nombre de cœurs logiques de la machine est utilisé. Les résultats PNG sont
+aussi mis en cache en mémoire : une même demande répétée est servie depuis le
+cache au lieu d'être re-rasterisée.
+
+```
+ASSET_CONV_THREADS=8 ../scripts/gen_tasks.py ../data ./output/ 480 | ./asset_conv
+```
+
 **scripts/lab_ex4.py Quatrième exercice du laboratoire
 
 **scripts/multi_proc.py** Un script Python permettant de lancer plusieurs

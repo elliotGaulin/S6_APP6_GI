@@ -11,13 +11,16 @@
 #include <unordered_map>
 #include <string>
 #include <cstring>
+#include <cstdlib>
+#include <mutex>
+#include <condition_variable>
 #include <thread>
+#include <stdexcept>
 
 namespace gif643 {
 
 const size_t    BPP         = 4;    // Bytes per pixel
 const float     ORG_WIDTH   = 48.0; // Original SVG image width in px.
-const int       NUM_THREADS = 1;    // Default value, changed by argv. 
 
 using PNGDataVec = std::vector<char>;
 using PNGDataPtr = std::shared_ptr<PNGDataVec>;
@@ -119,10 +122,14 @@ public:
     {
     }
 
-    void operator()()
+    /// \brief Parses, rasterizes and compresses the input SVG into a PNG
+    ///        stored in memory.
+    ///
+    /// Returns a shared pointer to the compressed PNG data, or nullptr if an
+    /// error occured (an error message is then sent to stderr).
+    PNGDataPtr run()
     {
         const std::string&  fname_in    = task_def_.fname_in;
-        const std::string&  fname_out   = task_def_.fname_out;
         const size_t&       width       = task_def_.size; 
         const size_t&       height      = task_def_.size; 
         const size_t        stride      = width * BPP;
@@ -136,6 +143,8 @@ public:
 
         NSVGimage*          image_in        = nullptr;
         NSVGrasterizer*     rast            = nullptr;
+
+        PNGDataPtr png_data;
 
         try {
             // Read the file ...
@@ -161,13 +170,9 @@ public:
             // Compress it ...
             PNGWriter writer;
             writer(width, height, BPP, &image_data[0], stride);
-
-            // Write it out ...
-            std::ofstream file_out(fname_out, std::ofstream::binary);
-            auto data = writer.getData();
-            file_out.write(&(data->front()), data->size());
+            png_data = writer.getData();
             
-        } catch (std::runtime_error e) {
+        } catch (const std::runtime_error& e) {
             std::cerr << "Exception while processing "
                       << fname_in
                       << ": "
@@ -184,8 +189,39 @@ public:
                   << fname_in 
                   << "." 
                   << std::endl;
+
+        return png_data;
     }
 };
+
+/// \brief Number of processing threads to use.
+///
+/// Reads the ASSET_CONV_THREADS environment variable. Falls back to the
+/// number of hardware threads, or 1 if it cannot be determined.
+int defaultNumThreads()
+{
+    unsigned int threads = std::thread::hardware_concurrency();
+    if (threads == 0) {
+        threads = 1;
+    }
+
+    const char* env = std::getenv("ASSET_CONV_THREADS");
+    if (env != nullptr) {
+        int value = std::atoi(env);
+        if (value > 0) {
+            threads = value;
+        } else {
+            std::cerr << "Warning: invalid ASSET_CONV_THREADS ('"
+                      << env
+                      << "'), using "
+                      << threads
+                      << " thread(s)."
+                      << std::endl;
+        }
+    }
+
+    return static_cast<int>(threads);
+}
 
 /// \brief A class that organizes the processing of SVG assets in PNG files.
 ///
@@ -199,18 +235,24 @@ public:
 ///    back of a queue for future processing. Returns immediately. If the 
 ///    definition is valid it will be processed in the future.
 ///
-/// TODO: Process assets in a thread pool.
-/// TODO: Cache the PNG result in memory if the same requests arrives again.
+/// The tasks are processed concurrently by a pool of worker threads. The
+/// queue and the PNG cache are protected by mutexes and a condition variable
+/// is used to wake up idle workers instead of busy-waiting.
 ///
 class Processor
 {
 private:
-    // The tasks to run queue (FIFO).
+    // The tasks to run queue (FIFO), protected by queue_mutex_.
     std::queue<TaskDef> task_queue_;
+    std::mutex          queue_mutex_;
+    std::condition_variable queue_cv_;
 
-    // The cache hash map (TODO). Note that we use the string definition as the // key.
+    // The cache hash map. Keyed by "<fname_in>;<size>" since the produced PNG
+    // only depends on those two. Values are shared so that several output
+    // files can be written from a single compressed result.
     using PNGHashMap = std::unordered_map<std::string, PNGDataPtr>;
     PNGHashMap png_cache_;
+    std::mutex cache_mutex_;
 
     bool should_run_;           // Used to signal the end of the processor to
                                 // threads.
@@ -221,19 +263,19 @@ public:
     /// \brief Default constructor.
     ///
     /// Creates background threads that monitors and processes the task queue.
-    /// These threads are joined and stopped at the destruction of the instance.
+    /// These threads are stopped and joined at the destruction of the instance.
     /// 
-    /// \param n_threads: Number of threads (default: NUM_THREADS)
-    Processor(int n_threads = NUM_THREADS):
+    /// \param n_threads: Number of threads (default: defaultNumThreads()).
+    Processor(int n_threads = defaultNumThreads()):
         should_run_(true)
     {
         if (n_threads <= 0) {
             std::cerr << "Warning, incorrect number of threads ("
                       << n_threads
                       << "), setting to "
-                      << NUM_THREADS
+                      << defaultNumThreads()
                       << std::endl;
-            n_threads = NUM_THREADS;
+            n_threads = defaultNumThreads();
         }
 
         for (int i = 0; i < n_threads; ++i) {
@@ -245,10 +287,7 @@ public:
 
     ~Processor()
     {
-        should_run_ = false;
-        for (auto& qthread: queue_threads_) {
-            qthread.join();
-        }
+        finish();
     }
 
     /// \brief Parse a task definition string and fills the references TaskDef
@@ -296,8 +335,7 @@ public:
     {
         TaskDef def;
         if (parse(line_org, def)) {
-            TaskRunner runner(def);
-            runner();
+            runTask(def);
         }
     }
 
@@ -307,31 +345,115 @@ public:
     /// nothing is queued.
     void parseAndQueue(const std::string& line_org)
     {
-        std::queue<TaskDef> queue;
         TaskDef def;
         if (parse(line_org, def)) {
             std::cerr << "Queueing task '" << line_org << "'." << std::endl;
-            task_queue_.push(def);
+            {
+                std::lock_guard<std::mutex> lock(queue_mutex_);
+                task_queue_.push(def);
+            }
+            queue_cv_.notify_one();
         }
     }
 
     /// \brief Returns if the internal queue is empty (true) or not.
     bool queueEmpty()
     {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
         return task_queue_.empty();
     }
 
+    /// \brief Stops the worker threads.
+    ///
+    /// Signals the end of the input: no more tasks will be queued. The workers
+    /// first drain the remaining tasks, then exit. All threads are joined.
+    /// Safe to call more than once.
+    void finish()
+    {
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            should_run_ = false;
+        }
+        queue_cv_.notify_all();
+
+        for (auto& qthread: queue_threads_) {
+            if (qthread.joinable()) {
+                qthread.join();
+            }
+        }
+        queue_threads_.clear();
+    }
+
 private:
+    /// \brief Processes one task, using the PNG cache.
+    ///
+    /// If the PNG for (fname_in, size) is already in the cache, it is reused
+    /// instead of being rasterized again. In all cases the PNG is written to
+    /// the requested output file.
+    void runTask(const TaskDef& def)
+    {
+        const std::string cache_key = def.fname_in + ";" + std::to_string(def.size);
+
+        PNGDataPtr png_data;
+
+        {
+            std::lock_guard<std::mutex> lock(cache_mutex_);
+            PNGHashMap::const_iterator it = png_cache_.find(cache_key);
+            if (it != png_cache_.end()) {
+                png_data = it->second;
+            }
+        }
+
+        if (png_data == nullptr) {
+            TaskRunner runner(def);
+            png_data = runner.run();
+            if (png_data == nullptr) {
+                return;
+            }
+
+            std::lock_guard<std::mutex> lock(cache_mutex_);
+            png_cache_[cache_key] = png_data;
+        } else {
+            std::cerr << "Cache hit for '"
+                      << def.fname_in
+                      << "' (size "
+                      << def.size
+                      << "), skipping re-processing."
+                      << std::endl;
+        }
+
+        std::ofstream file_out(def.fname_out, std::ofstream::binary);
+        if (file_out.is_open()) {
+            file_out.write(&(png_data->front()), png_data->size());
+        } else {
+            std::cerr << "Error: cannot open output file '"
+                      << def.fname_out
+                      << "'."
+                      << std::endl;
+        }
+    }
+
     /// \brief Queue processing thread function.
     void processQueue()
     {
-        while (should_run_) {
-            if (!task_queue_.empty()) {
-                TaskDef task_def = task_queue_.front();
+        while (true) {
+            TaskDef task_def;
+            {
+                std::unique_lock<std::mutex> lock(queue_mutex_);
+                queue_cv_.wait(lock, [this]() {
+                    return !task_queue_.empty() || !should_run_;
+                });
+
+                // If the queue is empty, the predicate guarantees that
+                // should_run_ is false: stop this worker.
+                if (task_queue_.empty()) {
+                    return;
+                }
+
+                task_def = task_queue_.front();
                 task_queue_.pop();
-                TaskRunner runner(task_def);
-                runner();
             }
+            runTask(task_def);
         }
     }
 };
@@ -359,12 +481,11 @@ int main(int argc, char** argv)
         std::cerr << "Using stdin (press CTRL-D for EOF)." << std::endl;
     }
 
-    // TODO: change the number of threads from args.
     Processor proc;
     
     while (!std::cin.eof()) {
 
-        std::string line, line_org;
+        std::string line;
 
         std::getline(std::cin, line);
         if (!line.empty()) {
@@ -376,6 +497,6 @@ int main(int argc, char** argv)
         file_in.close();
     }
 
-    // Wait until the processor queue's has tasks to do.
-    while (!proc.queueEmpty()) {};
+    // No more tasks will be pushed. Drain the queue and stop the workers.
+    proc.finish();
 }
