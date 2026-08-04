@@ -5,7 +5,10 @@ import os
 import subprocess
 import sys
 
-NUM_PROCESSES = 2
+NUM_PROCESSES = int(os.environ.get("ASSET_CONV_PROCESSES", "2"))
+if NUM_PROCESSES <= 0:
+    print("Warning: invalid ASSET_CONV_PROCESSES, using 2.", file=sys.stderr)
+    NUM_PROCESSES = 2
 
 def run_process(task_desc):
     p = subprocess.Popen(["./asset_conv"], stdin=subprocess.PIPE)
