@@ -16,6 +16,7 @@
 #include <condition_variable>
 #include <thread>
 #include <stdexcept>
+#include <chrono>
 
 namespace gif643 {
 
@@ -482,7 +483,8 @@ int main(int argc, char** argv)
     }
 
     Processor proc;
-    
+    std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+
     while (!std::cin.eof()) {
 
         std::string line;
@@ -499,4 +501,7 @@ int main(int argc, char** argv)
 
     // No more tasks will be pushed. Drain the queue and stop the workers.
     proc.finish();
+    std::chrono::steady_clock::time_point end = std::chrono::steady_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
+    std::cerr << "Processing time: " << duration << " ms" << std::endl;
 }
